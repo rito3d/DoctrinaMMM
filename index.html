@@ -102,7 +102,7 @@ header{padding-top:max(22px,env(safe-area-inset-top))}
 <div class="toast" id="toast"></div>
 <script>
 /* Diagnóstico: muestra en pantalla la versión y cualquier error */
-window.APP_VERSION='v13';
+window.APP_VERSION='v14';
 (function(){
   function bar(msg){var b=document.getElementById('diag');if(!b){b=document.createElement('div');b.id='diag';b.style.cssText='position:fixed;left:8px;right:8px;top:8px;z-index:9999;background:#b42318;color:#fff;padding:10px 12px;border-radius:10px;font:13px/1.35 system-ui,sans-serif;white-space:pre-wrap';document.body.appendChild(b)}b.textContent=(b.textContent?b.textContent+'\n':'')+'Error: '+msg}
   window.addEventListener('error',function(e){bar((e.message||'')+(e.filename?' ('+e.filename.split('/').pop()+':'+e.lineno+')':''))});
@@ -112,9 +112,17 @@ window.APP_VERSION='v13';
 </script>
 <script type="module">
 /* Firebase: misma versión y forma de conexión que la app de Alabanzas */
-import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
-import { getAuth, signInAnonymously, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, onSnapshot, query, orderBy, addDoc, updateDoc, setDoc, deleteDoc, writeBatch, arrayUnion, arrayRemove } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+/* v14: Firebase se carga sin bloquear. Si no hay internet y no se puede cargar, la app abre igual con la copia guardada en el celular. */
+let initializeApp,getAuth,signInAnonymously,onAuthStateChanged,initializeFirestore,persistentLocalCache,persistentMultipleTabManager,collection,doc,onSnapshot,query,orderBy,addDoc,updateDoc,setDoc,deleteDoc,writeBatch,arrayUnion,arrayRemove;
+let fbCargado=false;
+try{
+  const FBV='https://www.gstatic.com/firebasejs/10.12.2/';
+  const espera=ms=>new Promise((_,mal)=>setTimeout(()=>mal(new Error('sin conexión')),ms));
+  const [mA,mU,mF]=await Promise.race([Promise.all([import(FBV+'firebase-app.js'),import(FBV+'firebase-auth.js'),import(FBV+'firebase-firestore.js')]),espera(navigator.onLine?20000:6000)]);
+  ({initializeApp}=mA);({getAuth,signInAnonymously,onAuthStateChanged}=mU);
+  ({initializeFirestore,persistentLocalCache,persistentMultipleTabManager,collection,doc,onSnapshot,query,orderBy,addDoc,updateDoc,setDoc,deleteDoc,writeBatch,arrayUnion,arrayRemove}=mF);
+  fbCargado=true;
+}catch(e){console.warn('Firebase no cargó',e)}
 let fbApp=null,fbDb=null,fbAuth=null;
 const wDoc=d=>({_d:d,collection:n=>wCol(collection(d,n)),onSnapshot:(a,b)=>onSnapshot(d,a,b),set:(x,o)=>setDoc(d,x,o||{}),update:x=>updateDoc(d,x),delete:()=>deleteDoc(d)});
 const wCol=(c,q)=>({orderBy:f=>wCol(c,query(c,orderBy(f))),onSnapshot:(a,b)=>onSnapshot(q||c,a,b),doc:id=>wDoc(id?doc(c,id):doc(c)),add:x=>addDoc(c,x)});
@@ -144,6 +152,7 @@ const CURSO = 'discipulado-2026';   // un nombre distinto crea otro curso aparte
 /* ====================================== */
 
 const KEY='doctrina-asistencia-v2';
+const COPIA='doctrina-copia-'+CURSO;   // v14: copia de lo último que llegó de la nube, para abrir sin internet
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const uid=()=>Math.random().toString(36).slice(2,9);
 const hoy=()=>new Date().toISOString().slice(0,10);
@@ -170,7 +179,16 @@ const draft={};let listo=false;
 let db={ajustes:{...AJ},temas:[],alumnos:[],sesiones:[]},modo='local',estado='';
 let fs=null,ref=null;
 const nube=!!firebaseConfig.projectId;
-if(nube){
+let guardarCopia=()=>{};
+if(nube&&!fbCargado){
+  /* sin internet y sin la conexión guardada: se muestra la última copia, solo para ver */
+  try{const c=JSON.parse(localStorage.getItem(COPIA));if(c&&c.temas)db={...db,...c}}catch(e){}
+  modo='copia';estado=db.temas.length?'Sin internet · mostrando lo último guardado':'Sin internet · abre la app con internet una vez';
+  addEventListener('online',()=>location.reload());
+}else if(nube){
+  guardarCopia=()=>{clearTimeout(guardarCopia.h);guardarCopia.h=setTimeout(()=>{try{localStorage.setItem(COPIA,JSON.stringify({ajustes:db.ajustes,temas:db.temas,alumnos:db.alumnos,sesiones:db.sesiones}))}catch(e){}},800)};
+  /* mientras llega la nube, se ve la copia (así nunca abre en blanco) */
+  try{const c=JSON.parse(localStorage.getItem(COPIA));if(c&&c.temas)db={...db,...c}}catch(e){}
   try{
     firebase.initializeApp(firebaseConfig);
     fs=firebase.firestore();
@@ -184,17 +202,17 @@ if(nube){
     setTimeout(()=>{if(!conectado){estado='La nube no responde (paso: '+paso+'). Revisa internet y recarga la página';render()}},15000);
     const escuchar=()=>{
     if(escuchar.ya)return;escuchar.ya=1;paso='leyendo datos';
-    ref.onSnapshot(d=>{db.ajustes={...AJ,...(d.data()||{})};ok();render()},err);
-    ref.collection('temas').orderBy('orden').onSnapshot(q=>{db.temas=q.docs.map(d=>({subs:[],...d.data(),id:d.id}));ok();render()},err);
-    ref.collection('alumnos').orderBy('nombre').onSnapshot(q=>{db.alumnos=q.docs.map(d=>({recuperados:[],...d.data(),id:d.id}));ok();render()},err);
-    ref.collection('sesiones').onSnapshot(q=>{db.sesiones=q.docs.map(d=>({asis:{},...d.data(),id:d.id}));ok();render()},err);
+    ref.onSnapshot(d=>{db.ajustes={...AJ,...(d.data()||{})};ok();guardarCopia();render()},err);
+    ref.collection('temas').orderBy('orden').onSnapshot(q=>{db.temas=q.docs.map(d=>({subs:[],...d.data(),id:d.id}));ok();guardarCopia();render()},err);
+    ref.collection('alumnos').orderBy('nombre').onSnapshot(q=>{db.alumnos=q.docs.map(d=>({recuperados:[],...d.data(),id:d.id}));ok();guardarCopia();render()},err);
+    ref.collection('sesiones').onSnapshot(q=>{db.sesiones=q.docs.map(d=>({asis:{},...d.data(),id:d.id}));ok();guardarCopia();render()},err);
     };
     const auth=firebase.auth&&firebase.auth();
     if(auth){paso='identificando';auth.onAuthStateChanged(u=>{if(u)escuchar()});auth.signInAnonymously().catch(e=>{paso='identificando ('+(e.code||e.message)+')';escuchar()});setTimeout(escuchar,5000)}else escuchar();
     addEventListener('online',()=>{if(conectado)ok();render()});addEventListener('offline',()=>{if(conectado)ok();render()});
   }catch(e){modo='local';console.error(e)}
 }
-if(modo==='local'){
+if(modo==='local'&&!nube||modo==='local'&&fbCargado){
   try{db=JSON.parse(localStorage.getItem(KEY))}catch(e){}
   if(!db||!db.temas)db=ejemplo();
   db.ajustes={...AJ,...(db.ajustes||{})};
@@ -232,12 +250,16 @@ const S={
     const data={temaId:s.temaId,sub,fecha:s.fecha,profesor:s.profesor,asis:s.asis,nota:(s.nota||'').trim(),creado:Date.now()};if(subs.length>1)data.subs=subs;
     if(ref)return ref.collection('sesiones').doc(id).set(data,{merge:true}).catch(fallo);
     const ex=db.sesiones.find(x=>x.id===id);if(ex){Object.assign(ex,{...data,asis:{...ex.asis,...s.asis}})}else db.sesiones.push({id,...data});saveLocal();render()},
+  /* v14: poner o cambiar la asistencia de un alumno en una clase ya guardada (p. ej. una alumna nueva que hoy estuvo) */
+  asis(sesId,aid,v){if(ref)return ref.collection('sesiones').doc(sesId).update({['asis.'+aid]:v}).catch(fallo);
+    const x=db.sesiones.find(s=>s.id===sesId);if(x){x.asis={...x.asis,[aid]:v}}saveLocal();render()},
   recup(aid,r){if(ref)return ref.collection('alumnos').doc(aid).update({recuperados:FV().arrayUnion(r)}).catch(fallo);db.alumnos.find(a=>a.id===aid).recuperados.push(r);saveLocal();render()},
   temasBase(){if(ref){const b=fs.batch();TEMAS_BASE.forEach((n,i)=>b.set(ref.collection('temas').doc(),{nombre:n,subs:[],orden:i}));return b.commit().catch(fallo)}
     TEMAS_BASE.forEach((n,i)=>db.temas.push({id:uid(),nombre:n,subs:[],orden:i}));saveLocal();render()},
   limpiar(){db={ajustes:db.ajustes,temas:db.temas,alumnos:[],sesiones:[]};saveLocal();render()}
 };
 
+if(modo==='copia')for(const k in S){S[k]=()=>toast('Sin internet: abre la app con internet una vez para poder guardar')}
 /* ---------- cálculos ---------- */
 const tema=id=>db.temas.find(t=>t.id===id);
 const nTema=id=>db.temas.indexOf(tema(id))+1;
@@ -288,7 +310,8 @@ function header(){
     const s=stats(a);
     H.innerHTML=`<button class="back" data-act="volver" aria-label="Volver">‹</button>
     <div class="row"><div class="av" style="width:56px;height:56px;border-radius:28px;font-size:18px">${esc(ini(a.nombre))}</div>
-    <div class="grow"><h1 style="font-size:24px">${esc(a.nombre)}</h1><small>${s.comp} de ${db.temas.length} temas completados</small></div></div>
+    <div class="grow"><h1 style="font-size:24px">${esc(a.nombre)}</h1><small>${s.comp} de ${db.temas.length} temas completados</small></div>
+    <button class="back" style="font-size:16px;flex:none" data-act="editar-nom" aria-label="Corregir el nombre"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/></svg></button></div>
     <div class="stats"><div class="stat"><b>${s.pct}%</b><span>Asistencia</span></div><div class="stat"><b>${s.pres}</b><span>Presentes</span></div><div class="stat"><b style="color:#FFB98A">${s.faltas}</b><span>Faltas</span></div></div>`;
     return;
   }
@@ -329,7 +352,8 @@ function vDetalle(){
     else if(x.e==='rec'){dot='ok';txt=`Recuperado${x.r.fecha||x.r.profesor?' · '+porQuien(x.r.fecha,x.r.profesor):''}`}
     else if(x.e==='falta'){dot='no';txt=`Faltó el ${fmt(x.s.fecha)} · pendiente`;cls='pend';
       if(recup===key)form=fRec;else extra=`<button class="btn sm" data-recuperar="${esc(key)}">Recuperar</button>`}
-    else if(x.e==='antes'){dot='later';txt='Dado antes de que se inscribiera'}
+    else if(x.e==='antes'){dot='later';txt=`Se dio el ${fmt(x.s.fecha)}, antes de inscribirse`;
+      extra=`<span class="row" style="gap:4px;flex:none"><button class="btn sm" data-asis="${esc(x.s.id)}" data-v="1" aria-label="Estuvo en esta clase">✓ Estuvo</button><button class="btn ghost sm" style="background:none;color:var(--mute)" data-asis="${esc(x.s.id)}" data-v="0" aria-label="Faltó a esta clase">Faltó</button></span>`}
     else if(proximo){proximo=false;dot='next';txt='Próxima clase'}
     else{dot='later';txt='Por venir'}
     return {dot,txt,cls,extra,form}};
@@ -344,7 +368,7 @@ function vDetalle(){
       if(proximo){proximo=false;dot='<div class="dot next"></div>';txt='Próxima clase · '+esc(sig)}else{dot='<div class="dot later"></div>';txt=`Por venir · ${N} subtemas`}}
     else{
       if(falt){dot='<div class="dot no">✕</div>';cls='pend';txt=`${hechos} de ${N} subtemas · ${falt} por recuperar`}
-      else if(hechos===0&&dadas===N){dot='<div class="dot later"></div>';txt='Dado antes de que se inscribiera'}
+      else if(hechos===0&&dadas===N){dot='<div class="dot later"></div>';txt='Dado antes de que se inscribiera · si estuvo, toca «✓ Estuvo»'}
       else{dot='<div class="dot half"></div>';txt=`En curso · ${hechos} de ${N} subtemas`}
       filas=us.map((x,k)=>{const c=clase(t,x,k);
         return `<div class="li subli ${c.cls}"><div class="dot sm ${c.dot}">${c.dot==='ok'?'✓':c.dot==='no'?'✕':''}</div><div class="grow"><span style="font-size:13px;font-weight:500">${esc(x.u)}</span><span class="sub" style="font-size:12px;${c.cls?'color:var(--bad)':''}">${c.txt}</span></div>${c.extra}</div>${c.form}`}).join('')}
@@ -442,7 +466,8 @@ document.addEventListener('click',e=>{
   const d=b.dataset;
   if(d.tab){tab=d.tab;detalle=null;recup=null;render();scrollTo(0,0);return}
   if(d.filtro){filtro=d.filtro;render();return}
-  if(d.act==='editar-nom'){editNom=true;clear('e-nombre');render();const i=document.getElementById('e-nombre');if(i){i.focus();i.select()}return}
+  if(d.act==='editar-nom'){editNom=true;clear('e-nombre');render();const i=document.getElementById('e-nombre');if(i){i.scrollIntoView({block:'center'});i.focus();i.select()}return}
+  if(d.asis){const v=d.v==='1';S.asis(d.asis,detalle,v);toast(v?'Marcada como presente':'Marcada como falta');return}
   if(d.act==='cancelar-nom'){editNom=false;clear('e-nombre');render();return}
   if(d.alumno){editNom=false;clear('e-nombre');detalle=d.alumno;render();scrollTo(0,0);return}
   if(d.act==='volver'){editNom=false;detalle=null;recup=null;render();return}
